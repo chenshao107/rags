@@ -28,6 +28,23 @@ mkdir -p ~/.local/bin && cp rags ~/.local/bin/
 
 ---
 
+## 从命中读原文、分享给同事
+
+`rags grep "升级包下载完后卡住"` 会在命中下方打印可复制的阅读命令。路径相对于知识库根目录，从子目录搜索后也可以原地执行：
+
+```bash
+rags show --line 86 -- '研发经验/升级与烧录/FTP 排查.md'
+rags grep "升级包下载完后卡住" --json
+```
+
+`show` 显示带行号的正文。Markdown 按最近的 ATX 标题（如 `## 校验`）划分，长小节或普通文本最多显示命中附近 41 行。Markdown 文首 YAML 中的 HTTP(S) `source_path`、`source` 优先作为分享链接。要让没有原件链接的文章也能分享，在项目的 `.rags/config.yaml` 中配置文档根网址，例如：
+
+```yaml
+docs_base_url: https://docs.example.com/knowledge/
+```
+
+`--json` 输出结果数组，含 `score`、`path`、`start_line`、`end_line`、`text`，找到分享链接时附 `share_url`。Agent 先用 `path` 和 `start_line` 调用 `rags show` 阅读本地纯文本，回答时可附分享链接。用户要求核对原件，或本地文本缺少判断所需的图、表或版式信息时，再打开原件核对。普通文本检索兼容旧服务；公共库的结构化结果需要同时更新服务端与查询端。以上显示功能无需重建向量索引。
+
 ## 用法一：个人私有库
 
 适合：自己的项目/文档，本机开发和检索。

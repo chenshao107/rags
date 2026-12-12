@@ -11,13 +11,14 @@ import (
 
 // ProjectConfig represents .rags/config.yaml
 type ProjectConfig struct {
-	Name       string      `yaml:"name"`
-	Mode       string      `yaml:"mode,omitempty"`
-	Collection string      `yaml:"collection,omitempty"`
-	Paths      []string    `yaml:"paths"`
-	Exclude []string    `yaml:"exclude"`
-	Index   IndexConfig `yaml:"index"`
-	Public  *PublicMeta `yaml:"public,omitempty"`
+	DocsBaseURL string      `yaml:"docs_base_url,omitempty"`
+	Name        string      `yaml:"name"`
+	Mode        string      `yaml:"mode,omitempty"`
+	Collection  string      `yaml:"collection,omitempty"`
+	Paths       []string    `yaml:"paths"`
+	Exclude     []string    `yaml:"exclude"`
+	Index       IndexConfig `yaml:"index"`
+	Public      *PublicMeta `yaml:"public,omitempty"`
 }
 
 type IndexConfig struct {

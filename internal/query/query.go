@@ -12,11 +12,12 @@ import (
 
 // Result is a single search result with all metadata
 type Result struct {
-	Score     float64
-	FilePath  string
-	StartLine int
-	EndLine   int
-	Text      string
+	ShareURL  string  `json:"share_url,omitempty"`
+	Score     float64 `json:"score"`
+	FilePath  string  `json:"path"`
+	StartLine int     `json:"start_line"`
+	EndLine   int     `json:"end_line"`
+	Text      string  `json:"text"`
 }
 
 // Searcher runs the search pipeline
@@ -172,6 +173,7 @@ func FormatResults(results []Result) string {
 		sb.WriteString(fmt.Sprintf("[%.2f] %s:%d-%d\n", r.Score, r.FilePath, r.StartLine, r.EndLine))
 		text := safeTruncate(r.Text, 200)
 		sb.WriteString(text)
+		sb.WriteString("\n" + r.readingHint())
 		sb.WriteString("\n\n")
 	}
 	return strings.TrimSpace(sb.String())
@@ -222,6 +224,7 @@ func FormatExplore(results []Result, query string) string {
 				i+1, r.Score, label, r.FilePath, r.StartLine, r.EndLine))
 			text := safeTruncate(r.Text, 120)
 			sb.WriteString(fmt.Sprintf("   \"%s\"\n", text))
+			sb.WriteString(r.readingHint() + "\n")
 		}
 		sb.WriteString("\n")
 	}
@@ -234,6 +237,15 @@ func FormatExplore(results []Result, query string) string {
 	sb.WriteString("正文章节通常需要按时间顺序阅读（从小到大排序章号）。\n")
 
 	return sb.String()
+}
+
+func (r Result) readingHint() string {
+	quoted := "'" + strings.ReplaceAll(r.FilePath, "'", "'\"'\"'") + "'"
+	hint := fmt.Sprintf("  本地阅读：\n    rags show --line %d -- %s", r.StartLine, quoted)
+	if r.ShareURL != "" {
+		hint += "\n  分享给读者：" + r.ShareURL
+	}
+	return hint
 }
 
 func fileTypeLabel(path string) string {

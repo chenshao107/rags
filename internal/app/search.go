@@ -22,6 +22,7 @@ type SearchOptions struct {
 
 // SearchResult holds formatted output from a search run.
 type SearchResult struct {
+	Hits         []query.Result
 	Output       string
 	DisplayQuery string
 	ResultCount  int
@@ -98,6 +99,7 @@ func RunSearch(pcfg config.ProjectConfig, settings config.GlobalSettings, opts S
 	}
 
 	return SearchResult{
+		Hits:         allResults,
 		Output:       output,
 		DisplayQuery: displayQuery,
 		ResultCount:  len(allResults),

@@ -12,17 +12,18 @@ import (
 	"github.com/chenshao/rags/internal/app"
 	"github.com/chenshao/rags/internal/client"
 	"github.com/chenshao/rags/internal/config"
+	"github.com/chenshao/rags/internal/query"
 )
 
 const maxConcurrentSearches = 8
 
 // Server serves read-only search requests for a public rags repository.
 type Server struct {
-	RepoRoot  string
-	Config    config.ProjectConfig
-	Settings  config.GlobalSettings
-	Endpoint  string
-	network   string
+	RepoRoot   string
+	Config     config.ProjectConfig
+	Settings   config.GlobalSettings
+	Endpoint   string
+	network    string
 	listenAddr string
 
 	sem chan struct{}
@@ -144,7 +145,15 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusOK, client.SearchResponse{Output: result.Output})
+	response := client.SearchResponse{Output: result.Output}
+	if req.IncludeHits {
+		hits := result.Hits
+		if hits == nil {
+			hits = []query.Result{}
+		}
+		response.Hits = &hits
+	}
+	writeJSON(w, http.StatusOK, response)
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

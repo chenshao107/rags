@@ -72,6 +72,7 @@ to your project files. It uses:
 	root.AddCommand(initCmd())
 	root.AddCommand(updateCmd())
 	root.AddCommand(grepCmd())
+	root.AddCommand(showCmd())
 	root.AddCommand(filesCmd())
 	root.AddCommand(configCmd())
 	root.AddCommand(projectsCmd())
@@ -384,7 +385,7 @@ Examples:
 func grepCmd() *cobra.Command {
 	var topK int
 	var keywords []string
-	var dedup, explore bool
+	var dedup, explore, jsonOutput bool
 
 	cmd := &cobra.Command{
 		Use:   "grep [query]",
@@ -395,7 +396,8 @@ func grepCmd() *cobra.Command {
   2. Qdrant cosine-similarity search → top 50 candidate chunks
   3. Optional reranker (default bge-reranker-v2-m3) → refined top results
 
-Output format: score, file path, line range, and chunk text preview.
+Read hit content locally with rags show. The optional share_url is for human citations.
+Use the original when the user requests it or the local text omits necessary material (e.g. a diagram).
 
 == Directory scope ==
 
@@ -473,18 +475,25 @@ Examples:
 			}
 
 			if pcfg.IsPublic() && pcfg.Public != nil {
-				output, err := client.RemoteSearch(pcfg.Public.Endpoint, client.SearchRequest{
-					Queries:    queries,
-					TopK:       topK,
-					Dedup:      dedup,
-					Explore:    explore,
-					PathPrefix: pathPrefix,
+				response, err := client.RemoteSearch(pcfg.Public.Endpoint, client.SearchRequest{
+					IncludeHits: true,
+					Queries:     queries,
+					TopK:        topK,
+					Dedup:       dedup,
+					Explore:     explore,
+					PathPrefix:  pathPrefix,
 				})
 				if err != nil {
 					return err
 				}
-				fmt.Print(output)
-				return nil
+				if response.Hits == nil {
+					if jsonOutput {
+						return fmt.Errorf("public server needs an update to support --json")
+					}
+					fmt.Print(response.Output)
+					return nil
+				}
+				return printHits(cmd, projectRoot, pcfg, *response.Hits, queries[0], explore, jsonOutput)
 			}
 
 			settings, err := config.LoadSettings()
@@ -506,11 +515,11 @@ Examples:
 			if err != nil {
 				return err
 			}
-			fmt.Print(result.Output)
-			return nil
+			return printHits(cmd, projectRoot, pcfg, result.Hits, queries[0], explore, jsonOutput)
 		},
 	}
 
+	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Print search hits as a JSON array")
 	cmd.Flags().IntVarP(&topK, "top", "n", 5, "Number of top results to return")
 	cmd.Flags().StringArrayVarP(&keywords, "keyword", "k", nil, "Additional keyword to search (repeatable, merged with main query)")
 	cmd.Flags().BoolVarP(&dedup, "dedup", "d", false, "Only show best chunk per file")
