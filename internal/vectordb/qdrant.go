@@ -31,10 +31,10 @@ type SearchResult struct {
 
 // searchRequest is the body for POST /collections/{name}/points/search
 type searchRequest struct {
-	Vector      []float32            `json:"vector"`
-	Limit       int                  `json:"limit"`
-	WithPayload bool                 `json:"with_payload"`
-	Filter      *filter              `json:"filter,omitempty"`
+	Vector      []float32 `json:"vector"`
+	Limit       int       `json:"limit"`
+	WithPayload bool      `json:"with_payload"`
+	Filter      *filter   `json:"filter,omitempty"`
 }
 
 // searchResponse is the response from a search query
@@ -58,8 +58,9 @@ type filter struct {
 }
 
 type condition struct {
-	Key   string     `json:"key"`
-	Match matchValue `json:"match"`
+	Key   string      `json:"key"`
+	Match *matchValue `json:"match,omitempty"`
+	Range *indexRange `json:"range,omitempty"`
 }
 
 type matchValue struct {
@@ -240,27 +241,16 @@ func (c *Client) Search(collection string, vector []float32, limit int, filter *
 	return result.Result, nil
 }
 
-type facetRequest struct {
-	Key    string  `json:"key"`
-	Limit  int     `json:"limit"`
-	Filter *filter `json:"filter,omitempty"`
-}
-
-type facetResponse struct {
-	Result struct {
-		Hits []struct {
-			Value string `json:"value"`
-			Count int    `json:"count"`
-		} `json:"hits"`
-	} `json:"result"`
+type indexRange struct {
+	GTE int `json:"gte"`
 }
 
 type scrollRequest struct {
-	Filter      *filter `json:"filter,omitempty"`
-	Limit       int     `json:"limit"`
-	WithPayload bool    `json:"with_payload"`
-	WithVector  bool    `json:"with_vector"`
-	Offset      any     `json:"offset,omitempty"`
+	Filter      *filter  `json:"filter,omitempty"`
+	Limit       int      `json:"limit"`
+	WithPayload []string `json:"with_payload"`
+	WithVector  bool     `json:"with_vector"`
+	Offset      any      `json:"offset,omitempty"`
 }
 
 type scrollResponse struct {
@@ -272,60 +262,17 @@ type scrollResponse struct {
 	} `json:"result"`
 }
 
-// ListFilePaths returns distinct file_path values indexed for a project.
-func (c *Client) ListFilePaths(collection, projectName string) ([]string, error) {
-	paths, err := c.listFilePathsFacet(collection, projectName)
-	if err == nil {
-		return paths, nil
-	}
-	return c.listFilePathsScroll(collection, projectName)
-}
-
-func (c *Client) listFilePathsFacet(collection, projectName string) ([]string, error) {
-	req := facetRequest{
-		Key:    "file_path",
-		Limit:  100000,
-		Filter: ProjectFilter(projectName),
-	}
-	body, _ := json.Marshal(req)
-	url := fmt.Sprintf("%s/collections/%s/facet", c.BaseURL, collection)
-	httpReq, _ := http.NewRequest(http.MethodPost, url, bytes.NewReader(body))
-	httpReq.Header.Set("Content-Type", "application/json")
-
-	resp, err := c.HTTP.Do(httpReq)
-	if err != nil {
-		return nil, fmt.Errorf("facet file paths: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		respBody, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("facet file paths failed (%d): %s", resp.StatusCode, string(respBody))
-	}
-
-	var result facetResponse
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return nil, fmt.Errorf("decode facet response: %w", err)
-	}
-
-	paths := make([]string, 0, len(result.Result.Hits))
-	for _, hit := range result.Result.Hits {
-		if hit.Value != "" {
-			paths = append(paths, hit.Value)
-		}
-	}
-	return paths, nil
-}
-
-func (c *Client) listFilePathsScroll(collection, projectName string) ([]string, error) {
-	seen := make(map[string]bool)
+// IndexedFiles reads only metadata, never the document text or embeddings.
+// An empty hash indicates mixed revisions left by an old or interrupted update.
+func (c *Client) IndexedFiles(collection, projectName, prefix string) (map[string]string, error) {
+	seen := make(map[string]string)
 	var offset any
 
 	for {
 		req := scrollRequest{
-			Filter:      ProjectFilter(projectName),
-			Limit:       256,
-			WithPayload: true,
+			Filter:      SearchFilter(projectName, prefix),
+			Limit:       1024,
+			WithPayload: []string{"file_path", "file_hash"},
 			WithVector:  false,
 			Offset:      offset,
 		}
@@ -353,9 +300,15 @@ func (c *Client) listFilePathsScroll(collection, projectName string) ([]string, 
 		resp.Body.Close()
 
 		for _, pt := range result.Result.Points {
-			if v, ok := pt.Payload["file_path"].(string); ok && v != "" {
-				seen[v] = true
+			path, _ := pt.Payload["file_path"].(string)
+			if path == "" || !strings.HasPrefix(path, prefix) {
+				continue
 			}
+			hash, _ := pt.Payload["file_hash"].(string)
+			if previous, ok := seen[path]; ok && previous != hash {
+				hash = ""
+			}
+			seen[path] = hash
 		}
 
 		if result.Result.NextPageOffset == nil {
@@ -364,22 +317,17 @@ func (c *Client) listFilePathsScroll(collection, projectName string) ([]string, 
 		offset = result.Result.NextPageOffset
 	}
 
-	paths := make([]string, 0, len(seen))
-	for p := range seen {
-		paths = append(paths, p)
-	}
-	return paths, nil
+	return seen, nil
 }
 
-// DeleteByFilePath deletes all points matching a file_path
-func (c *Client) DeleteByFilePath(collection, filePath string) error {
-	req := deleteRequest{
-		Filter: filter{
-			Must: []condition{
-				{Key: "file_path", Match: matchValue{Value: filePath}},
-			},
-		},
+// DeleteFileChunks removes the tail of a single file, or all chunks for keep=0.
+func (c *Client) DeleteFileChunks(collection, projectName, filePath string, keep int) error {
+	selector := ProjectFilter(projectName)
+	selector.Must = append(selector.Must, condition{Key: "file_path", Match: &matchValue{Value: filePath}})
+	if keep > 0 {
+		selector.Must = append(selector.Must, condition{Key: "chunk_index", Range: &indexRange{GTE: keep}})
 	}
+	req := deleteRequest{Filter: *selector}
 	body, _ := json.Marshal(req)
 	url := fmt.Sprintf("%s/collections/%s/points/delete?wait=true", c.BaseURL, collection)
 	httpReq, _ := http.NewRequest(http.MethodPost, url, bytes.NewReader(body))
@@ -425,12 +373,12 @@ func ProjectFilter(projectName string) *filter {
 // SearchFilter creates a filter for project scope and optional file_path prefix.
 func SearchFilter(projectName, pathPrefix string) *filter {
 	must := []condition{
-		{Key: "project", Match: matchValue{Value: projectName}},
+		{Key: "project", Match: &matchValue{Value: projectName}},
 	}
 	if pathPrefix != "" {
 		must = append(must, condition{
 			Key:   "file_path",
-			Match: matchValue{Prefix: pathPrefix},
+			Match: &matchValue{Prefix: pathPrefix},
 		})
 	}
 	return &filter{Must: must}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -204,9 +205,12 @@ Examples:
 
 func updateCmd() *cobra.Command {
 	var workers int
+	var scopes []string
+	var hooksDir string
 
 	cmd := &cobra.Command{
 		Use:   "update",
+		Args:  cobra.NoArgs,
 		Short: "Incrementally sync the index with file changes",
 		Long: `Scan the project for file changes and update only what's needed:
 
@@ -221,14 +225,16 @@ func updateCmd() *cobra.Command {
 
   Only files that actually changed are re-indexed. Unchanged files are skipped.
 
-  Walks up to find .rags from the current directory. Update always covers
-  the whole project, not just the current subdirectory.
+  Walks up to find .rags from the current directory. By default the whole project is updated.
+  Repeat --scope for project-relative directories. Scoped updates skip global GC.
+  Optional hooks run under the update lock before scanning. Explicit scopes
+  take precedence over the directories requested by hooks.
 
 Examples:
   rags update                        Update current project incrementally
   cd project/subdir && rags update   Same — updates the whole project`,
 
-		Example: "  rags update",
+		Example: "  rags update --scope docs --scope notes\n  rags update --hooks-dir ~/.config/rags/update.d",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cwd, err := os.Getwd()
 			if err != nil {
@@ -267,6 +273,23 @@ Examples:
 				return fmt.Errorf("resolve collection: %w", err)
 			}
 
+			lock, err := project.LockUpdate(projectRoot)
+			if err != nil {
+				return err
+			}
+			defer lock.Close()
+			requested, err := project.RunUpdateHooks(projectRoot, hooksDir)
+			if err != nil {
+				return err
+			}
+			if len(scopes) == 0 {
+				scopes = requested
+			}
+			pcfg, scope, err := indexer.LimitScan(projectRoot, pcfg, scopes)
+			if err != nil {
+				return err
+			}
+
 			// Load current state
 			state, err := config.LoadProjectState(projectRoot)
 			if err != nil {
@@ -285,8 +308,31 @@ Examples:
 				return fmt.Errorf("scan: %w", err)
 			}
 
-			// Compute diff
-			newFiles, modifiedFiles, skippedFiles, deletedFiles := indexer.ComputeDiff(files, state)
+			exists, err := vdb.CollectionExists(collectionName)
+			if err != nil {
+				return err
+			}
+			indexed := make(map[string]string)
+			if exists {
+				prefixes := scope
+				if len(prefixes) == 0 {
+					prefixes = indexer.Scope{""}
+				}
+				for _, prefix := range prefixes {
+					entries, err := vdb.IndexedFiles(collectionName, pcfg.Name, prefix)
+					if err != nil {
+						return fmt.Errorf("read indexed files: %w", err)
+					}
+					maps.Copy(indexed, entries)
+				}
+			} else if len(scope) > 0 && len(state.Files) > 0 {
+				return fmt.Errorf("collection missing; run a full update to restore the project")
+			} else {
+				state.Files = make(map[string]string)
+			}
+
+			scopedState := scope.DiffState(state, indexed, files)
+			newFiles, modifiedFiles, skippedFiles, deletedFiles := indexer.ComputeDiff(files, scopedState)
 
 			fmt.Printf("  %d new, %d modified, %d removed, %d unchanged\n",
 				len(newFiles), len(modifiedFiles), len(deletedFiles), len(skippedFiles))
@@ -294,25 +340,10 @@ Examples:
 				fmt.Printf("  skip %s\n", f.RelPath)
 			}
 
-			// Remove vectors for files gone from disk (state diff + Qdrant orphans)
-			indexedPaths, err := vdb.ListFilePaths(collectionName, pcfg.Name)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "Warning: list indexed files: %v\n", err)
-			} else {
-				orphanFiles := indexer.FindOrphanIndexedFiles(indexedPaths, files)
-				if len(orphanFiles) > 0 {
-					fmt.Printf("  %d orphan(s) in Qdrant but missing on disk\n", len(orphanFiles))
-					for _, path := range orphanFiles {
-						fmt.Printf("  orphan %s\n", path)
-					}
-				}
-				deletedFiles = indexer.MergeDeletedFiles(deletedFiles, orphanFiles)
-			}
-
 			// Handle deleted files
-			if len(deletedFiles) > 0 {
+			if exists && len(deletedFiles) > 0 {
 				fmt.Printf("Removing %d files...\n", len(deletedFiles))
-				if err := idx.DeleteFiles(collectionName, deletedFiles); err != nil {
+				if err := idx.DeleteFiles(collectionName, pcfg.Name, deletedFiles); err != nil {
 					return fmt.Errorf("delete files: %w", err)
 				}
 				for _, path := range deletedFiles {
@@ -326,7 +357,7 @@ Examples:
 			// Index new files
 			toIndex := append(newFiles, modifiedFiles...)
 			if len(toIndex) > 0 {
-				if project.NeedsFullReindexReset(state, len(files), len(toIndex)) {
+				if len(scope) == 0 && project.NeedsFullReindexReset(state, len(files), len(toIndex)) {
 					if err := project.ResetCollection(vdb, collectionName); err != nil {
 						return err
 					}
@@ -357,10 +388,15 @@ Examples:
 				fmt.Println("Nothing to index.")
 			}
 
-			// Update state
-			newState := indexer.UpdateState(state, files, deletedFiles)
-			if err := config.SaveProjectState(projectRoot, newState); err != nil {
-				return fmt.Errorf("save state: %w", err)
+			// Each successful deletion and file write has been checkpointed.
+			if len(scope) > 0 {
+				fmt.Println("✓ Scoped update complete")
+				return nil
+			}
+			if !exists && len(files) == 0 {
+				if err := config.SaveProjectState(projectRoot, state); err != nil {
+					return err
+				}
 			}
 
 			// Cross-project GC
@@ -378,6 +414,8 @@ Examples:
 		},
 	}
 
+	cmd.Flags().StringArrayVar(&scopes, "scope", nil, "Update a project-relative subdirectory (repeatable)")
+	cmd.Flags().StringVar(&hooksDir, "hooks-dir", os.Getenv("RAGS_UPDATE_HOOKS_DIR"), "Directory of trusted pre-update .sh and .py scripts")
 	cmd.Flags().IntVar(&workers, "workers", 0, "Parallel indexing workers (default: RAGS_INDEX_WORKERS or min(8, NumCPU))")
 	return cmd
 }

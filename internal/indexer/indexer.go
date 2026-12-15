@@ -26,10 +26,11 @@ type Indexer struct {
 
 // FileInfo holds metadata about a scanned file
 type FileInfo struct {
-	Path    string
-	RelPath string
-	Hash    string
-	Size    int64
+	Path              string
+	RelPath           string
+	Hash              string
+	Size              int64
+	PreviouslyIndexed bool
 }
 
 // Chunk represents a text chunk with position metadata
@@ -58,7 +59,7 @@ func (idx *Indexer) ScanFiles(root string, cfg config.ProjectConfig) ([]FileInfo
 
 		err := filepath.Walk(scanPath, func(path string, info os.FileInfo, err error) error {
 			if err != nil {
-				return nil // skip files we can't read
+				return err
 			}
 			if info.IsDir() {
 				if excludeSet[info.Name()] {
@@ -66,17 +67,28 @@ func (idx *Indexer) ScanFiles(root string, cfg config.ProjectConfig) ([]FileInfo
 				}
 				return nil
 			}
-			if !shouldIndexFile(path, info) {
-				return nil
-			}
 			if excludeSet[info.Name()] {
 				return nil
 			}
-
-			relPath, _ := filepath.Rel(root, path)
+			if info.Mode()&os.ModeSymlink != 0 {
+				// Preserve file links supported by earlier indexes, without
+				// descending into linked directories.
+				info, err = os.Stat(path)
+				if err != nil {
+					return err
+				}
+			}
+			ok, err := shouldIndexFile(path, info)
+			if err != nil || !ok {
+				return err
+			}
+			relPath, err := filepath.Rel(root, path)
+			if err != nil {
+				return err
+			}
 			hash, err := fileHash(path)
 			if err != nil {
-				return nil
+				return err
 			}
 
 			files = append(files, FileInfo{
@@ -123,38 +135,6 @@ func ComputeDiff(scanned []FileInfo, state config.ProjectState) (newFiles, modif
 	}
 
 	return
-}
-
-// FindOrphanIndexedFiles returns file paths present in Qdrant but absent from disk scan.
-func FindOrphanIndexedFiles(indexedPaths []string, scanned []FileInfo) []string {
-	scannedSet := make(map[string]bool, len(scanned))
-	for _, f := range scanned {
-		scannedSet[f.RelPath] = true
-	}
-
-	var orphans []string
-	for _, path := range indexedPaths {
-		if !scannedSet[path] {
-			orphans = append(orphans, path)
-		}
-	}
-	return orphans
-}
-
-// MergeDeletedFiles deduplicates deleted file paths while preserving order.
-func MergeDeletedFiles(parts ...[]string) []string {
-	seen := make(map[string]bool)
-	var out []string
-	for _, part := range parts {
-		for _, path := range part {
-			if path == "" || seen[path] {
-				continue
-			}
-			seen[path] = true
-			out = append(out, path)
-		}
-	}
-	return out
 }
 
 // DefaultIndexWorkers returns parallel indexing worker count.
@@ -212,7 +192,7 @@ func (idx *Indexer) IndexFiles(root string, collection string, projectName strin
 				return
 			}
 
-			chunks, err := ChunkFile(f.Path, f.RelPath, chunkSize, overlap)
+			chunks, err := readChunks(f, chunkSize, overlap)
 			if err != nil {
 				mu.Lock()
 				if firstErr == nil {
@@ -222,15 +202,19 @@ func (idx *Indexer) IndexFiles(root string, collection string, projectName strin
 				return
 			}
 
-			if len(chunks) > 0 {
-				if err := idx.indexChunks(collection, projectName, f, chunks); err != nil {
-					mu.Lock()
-					if firstErr == nil {
-						firstErr = err
-					}
-					mu.Unlock()
-					return
+			err = idx.indexChunks(collection, projectName, f, chunks)
+			if err == nil && f.PreviouslyIndexed {
+				// Stable IDs overwrite the prefix. Remove the old tail only after
+				// every new batch succeeded, including when the file became blank.
+				err = idx.VDB.DeleteFileChunks(collection, projectName, f.RelPath, len(chunks))
+			}
+			if err != nil {
+				mu.Lock()
+				if firstErr == nil {
+					firstErr = fmt.Errorf("index %s: %w", f.RelPath, err)
 				}
+				mu.Unlock()
+				return
 			}
 
 			n := done.Add(1)
@@ -272,6 +256,9 @@ func (idx *Indexer) indexChunks(collection, projectName string, f FileInfo, chun
 			return fmt.Errorf("embed %s batch [%d:%d]: %w", f.RelPath, i, end, err)
 		}
 
+		if len(vectors) != len(batch) {
+			return fmt.Errorf("expected %d embeddings, got %d", len(batch), len(vectors))
+		}
 		points := make([]vectordb.Point, len(batch))
 		for j, vec := range vectors {
 			c := batch[j]
@@ -299,26 +286,14 @@ func (idx *Indexer) indexChunks(collection, projectName string, f FileInfo, chun
 }
 
 // DeleteFiles removes chunks for a list of file paths from the vector DB
-func (idx *Indexer) DeleteFiles(collection string, files []string) error {
+func (idx *Indexer) DeleteFiles(collection, projectName string, files []string) error {
 	for _, fp := range files {
 		fmt.Printf("  remove %s\n", fp)
-		if err := idx.VDB.DeleteByFilePath(collection, fp); err != nil {
+		if err := idx.VDB.DeleteFileChunks(collection, projectName, fp, 0); err != nil {
 			return fmt.Errorf("delete %s: %w", fp, err)
 		}
 	}
 	return nil
-}
-
-// UpdateState merges the scan results into the state
-func UpdateState(state config.ProjectState, scanned []FileInfo, deleted []string) config.ProjectState {
-	newState := config.ProjectState{Files: make(map[string]string)}
-	// Add/update scanned files
-	for _, f := range scanned {
-		newState.Files[f.RelPath] = f.Hash
-	}
-	// deleted files are simply not added
-	_ = deleted
-	return newState
 }
 
 // chunkPara is a paragraph with source line numbers for chunking
@@ -328,11 +303,14 @@ type chunkPara struct {
 	endLine   int
 }
 
-// ChunkFile splits a file into overlapping chunks by paragraphs
-func ChunkFile(absPath, relPath string, chunkSize, overlap int) ([]Chunk, error) {
-	data, err := os.ReadFile(absPath)
+// Verify the exact bytes being embedded still match the scan.
+func readChunks(file FileInfo, chunkSize, overlap int) ([]Chunk, error) {
+	data, err := os.ReadFile(file.Path)
 	if err != nil {
 		return nil, err
+	}
+	if fmt.Sprintf("%x", sha256.Sum256(data)) != file.Hash {
+		return nil, fmt.Errorf("file changed during update; retry")
 	}
 
 	text := string(data)

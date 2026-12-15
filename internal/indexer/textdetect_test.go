@@ -49,19 +49,19 @@ func TestShouldIndexFileByContent(t *testing.T) {
 	}
 
 	textInfo, _ := os.Stat(textPath)
-	if !shouldIndexFile(textPath, textInfo) {
+	if ok, err := shouldIndexFile(textPath, textInfo); err != nil || !ok {
 		t.Fatal("expected real text file")
 	}
 	fakeInfo, _ := os.Stat(binaryAsText)
-	if shouldIndexFile(binaryAsText, fakeInfo) {
+	if ok, err := shouldIndexFile(binaryAsText, fakeInfo); err != nil || ok {
 		t.Fatal("expected binary with .txt extension to be skipped")
 	}
 	binInfo, _ := os.Stat(binPath)
-	if shouldIndexFile(binPath, binInfo) {
+	if ok, err := shouldIndexFile(binPath, binInfo); err != nil || ok {
 		t.Fatal("expected .bin to be skipped")
 	}
 	noExtInfo, _ := os.Stat(noExtText)
-	if !shouldIndexFile(noExtText, noExtInfo) {
+	if ok, err := shouldIndexFile(noExtText, noExtInfo); err != nil || !ok {
 		t.Fatal("expected extensionless text file")
 	}
 }

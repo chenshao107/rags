@@ -45,6 +45,43 @@ docs_base_url: https://docs.example.com/knowledge/
 
 `--json` 输出结果数组，含 `score`、`path`、`start_line`、`end_line`、`text`，找到分享链接时附 `share_url`。Agent 先用 `path` 和 `start_line` 调用 `rags show` 阅读本地纯文本，回答时可附分享链接。用户要求核对原件，或本地文本缺少判断所需的图、表或版式信息时，再打开原件核对。普通文本检索兼容旧服务；公共库的结构化结果需要同时更新服务端与查询端。以上显示功能无需重建向量索引。
 
+## 局部更新和自定义同步脚本
+
+`rags update` 默认按项目配置扫描全库。指定一个或多个项目根目录下的现有子目录，可只处理这些目录中的新增、改动、删除和残留向量。父子范围自动合并。指定范围须在配置的 `paths` 内，排除目录、符号链接目录、缺失目录和越界路径会报错。清空一个分类时保留空目录，便于确认删除范围。
+
+```bash
+rags update --scope 研发经验
+rags update --scope 研发经验/BK7258 --scope 研发经验/通用
+```
+
+更新按知识库加独占锁，冲突时后来的任务报错退出。局部更新跳过整库重置和跨项目清理。更新会检查范围内 Qdrant 分块的文件哈希，混有历史版本的文章会重新索引。新分块全部写入后才清理多余的旧分块，每个文件成功后原子替换状态文件。中途失败可以重跑。
+
+### 脚本目录
+
+将本机同步逻辑放到代码仓库和资料库之外，例如 `~/.config/rags/update.d/`。可用 `--hooks-dir` 为一次运行指定目录，或给该库的更新任务设置环境变量 `RAGS_UPDATE_HOOKS_DIR`。只执行指定目录第一层的 `.sh`、`.py`，按文件名顺序运行。可执行脚本使用自己的解释器声明，普通脚本分别使用 `sh` 和 `python3`。
+
+脚本以文档根目录为工作目录，`RAGS_ROOT` 指向该目录。每个脚本把需要更新的相对目录逐行追加到 `RAGS_SCOPE_FILE`。显式 `--scope` 优先于脚本声明。两者都为空时执行默认全库更新。任一脚本以非零状态退出时终止本轮索引，已经复制的文件由脚本自行管理。同步脚本应允许重跑，每次成功都声明目标目录，以便上一次索引失败后重试。
+
+例如将下面的脚本存为 `~/.config/rags/update.d/10-notes.sh`，运行前将 `NOTES_SOURCE` 设为待发布文章目录。示例只复制新增和修改的文件，目标端独有文件会保留。
+
+```sh
+#!/bin/sh
+set -eu
+test -d "${NOTES_SOURCE:?请设置来源目录}"
+mkdir -p "$RAGS_ROOT/研发经验"
+cp -R "$NOTES_SOURCE/." "$RAGS_ROOT/研发经验/"
+printf '%s\n' 研发经验 >> "$RAGS_SCOPE_FILE"
+```
+
+本机直接运行 `rags update --hooks-dir ~/.config/rags/update.d`。Docker 部署用仓库内的宿主机入口，支持非交互定时执行。
+
+```bash
+./docker/update.sh --hooks-dir ~/.config/rags/update.d
+./docker/update.sh --scope 研发经验
+```
+
+Docker 入口使用 Bash 和 flock。同步脚本由宿主机当前账号执行，可访问宿主机 Git 仓库和文件目录，随后由容器内的 CLI 写索引。首次使用新参数前要更新 rags 镜像。需要每次运行宿主机脚本时，将定时任务指向此入口。容器启动选项 `RAGS_AUTO_UPDATE` 只在容器内部运行。
+
 ## 用法一：个人私有库
 
 适合：自己的项目/文档，本机开发和检索。

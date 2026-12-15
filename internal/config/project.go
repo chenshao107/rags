@@ -91,7 +91,7 @@ func LoadProjectState(projectRoot string) (ProjectState, error) {
 	}
 	var s ProjectState
 	if err := json.Unmarshal(data, &s); err != nil {
-		return ProjectState{Files: make(map[string]string)}, nil
+		return ProjectState{}, fmt.Errorf("parse state: %w", err)
 	}
 	if s.Files == nil {
 		s.Files = make(map[string]string)
@@ -113,10 +113,25 @@ func SaveProjectState(projectRoot string, s ProjectState) error {
 		return fmt.Errorf("marshal state: %w", err)
 	}
 	path := filepath.Join(dir, "state.json")
-	if err := os.WriteFile(path, data, 0644); err != nil {
+	temp, err := os.CreateTemp(dir, "state-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(temp.Name())
+	if err = temp.Chmod(0644); err == nil {
+		_, err = temp.Write(data)
+	}
+	if err == nil {
+		err = temp.Sync()
+	}
+	closeErr := temp.Close()
+	if err != nil {
 		return fmt.Errorf("write state: %w", err)
 	}
-	return nil
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(temp.Name(), path)
 }
 
 // HasRagsProject checks if a directory has an initialized .rags project

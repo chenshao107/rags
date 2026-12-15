@@ -28,26 +28,15 @@ var knownBinaryExt = map[string]bool{
 }
 
 // shouldIndexFile decides whether a file should be indexed using extension hints and content sniffing.
-func shouldIndexFile(path string, info os.FileInfo) bool {
-	if info.Size() == 0 {
-		return false
+func shouldIndexFile(path string, info os.FileInfo) (bool, error) {
+	if !info.Mode().IsRegular() || info.Size() == 0 || knownBinaryExt[strings.ToLower(filepath.Ext(info.Name()))] {
+		return false, nil
 	}
-
-	ext := strings.ToLower(filepath.Ext(info.Name()))
-	if knownBinaryExt[ext] {
-		return false
+	sample, err := readFilePrefix(path, info.Size(), textSampleSize)
+	if err != nil {
+		return false, err
 	}
-
-	return looksLikeTextFile(path, info.Size())
-}
-
-// looksLikeTextFile reads a prefix of the file and checks for binary markers.
-func looksLikeTextFile(path string, size int64) bool {
-	sample, err := readFilePrefix(path, size, textSampleSize)
-	if err != nil || len(sample) == 0 {
-		return false
-	}
-	return isTextContent(sample)
+	return isTextContent(sample), nil
 }
 
 func readFilePrefix(path string, size int64, max int) ([]byte, error) {
